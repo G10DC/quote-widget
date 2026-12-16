@@ -2,7 +2,7 @@
 # il pannello ad anelli) oppure in una finestra libera.
 # I dati arrivano da quote.mjs (una riga JSON); qui c'è solo la grafica. Avvio senza console: avvia.vbs
 # -Data <file.json> usa dati finti; -Screenshot <file.png> salva un'immagine ed esce (servono per le prove).
-param([string]$Data, [string]$Screenshot, [ValidateRange(1, 1440)][int]$Minutes = 5, [ValidateRange(1, 600)][int]$Timeout = 60, [ValidateSet('', 'dark', 'light')][string]$ForceTheme, [ValidateSet('', 'bar', 'free')][string]$Mode, [string]$Collector = (Join-Path $PSScriptRoot 'quote.mjs'))
+param([string]$Data, [string]$Screenshot, [ValidateRange(1, 1440)][int]$Minutes = 5, [ValidateRange(1, 600)][int]$Timeout = 60, [ValidateSet('', 'dark', 'light')][string]$ForceTheme, [ValidateSet('', 'bar', 'free')][string]$ForceMode, [string]$Collector = (Join-Path $PSScriptRoot 'quote.mjs'))
 $ErrorActionPreference = 'Stop'
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -307,6 +307,7 @@ $poll.Add_Tick({
 
 function Save-Shot {
   $w = if ($script:mode -eq 'bar') { $bar } else { $win }
+  $w.Dispatcher.Invoke([Action]{}, 'ApplicationIdle') # lascia finire il disegno
   $w.UpdateLayout()
   $bmp = New-Object Windows.Media.Imaging.RenderTargetBitmap(([int]$w.ActualWidth * 2), ([int]$w.ActualHeight * 2), 192, 192, [Windows.Media.PixelFormats]::Pbgra32)
   $bmp.Render($w)
@@ -341,7 +342,7 @@ if ((Test-Path -LiteralPath $stateFile) -and -not $test) {
     if ($null -ne $s.left -and $null -ne $s.top -and (Test-OnScreen ([double]$s.left) ([double]$s.top))) { $script:free.left = [double]$s.left; $script:free.top = [double]$s.top }
   } catch {} # stato illeggibile: si parte dalla barra
 }
-if ($Mode) { $script:mode = $Mode }
+if ($ForceMode) { $script:mode = $ForceMode }
 
 function Place-Bar { # all'estremità sinistra della barra del monitor principale, alta quanto lei
   $r = [Native]::Taskbar()
@@ -375,7 +376,7 @@ function Set-Mode($m) {
   if ($m -eq 'bar') {
     $win.Topmost = $true; $menu.Placement = 'Top'
     if ((Place-Bar) -or $test) { $bar.Show() } # se la barra è coperta ci pensa $guard quando torna
-    $guard.Start()
+    if (-not $Screenshot) { $guard.Start() } # nelle immagini di prova il widget vero coprirebbe la barra
   } else {
     $guard.Stop(); $bar.Hide(); $menu.Placement = 'MousePoint'
     $win.Topmost = $script:free.topmost
