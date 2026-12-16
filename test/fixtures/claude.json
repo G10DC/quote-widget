@@ -1,0 +1,7 @@
+{
+ "is_error": false,
+ "num_turns": 0,
+ "total_cost_usd": 0,
+ "local_command": "usage",
+ "result": "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 25% used · 4h 29m of 5h · resets Dec 16, 3pm (Europe/Rome)\nCurrent week (all models): 65% used · day 3 of 7 · resets Dec 20, 9pm (Europe/Rome)"
+}
