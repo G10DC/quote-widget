@@ -62,7 +62,7 @@ test('Formato inatteso, nessuna percentuale inventata o dato privato', () => {
   const copy = structuredClone(agy)
   copy.command.data.groups[0].buckets[0].remaining_fraction = null
   for (const result of [
-    parseClaude({ ...claude, result: 'Current session: secret@example.org' }),
+    parseClaude({ ...claude, result: 'Current week (secret@example.org): 10% used' }),
     parseCodex({ rateLimitsByLimitId: {} }), parseCodex({ rateLimits: { primary: null, secondary: null } }),
     parseCodex({ rateLimits: { primary: { windowDurationMins: 300, usedPercent: null } } }),
     parseAgy({}), parseAgy(copy)
@@ -71,4 +71,19 @@ test('Formato inatteso, nessuna percentuale inventata o dato privato', () => {
     assert.equal(result.error, 'Formato inatteso')
     assert.deepEqual(result.groups, [])
   }
+})
+
+test('Claude: senza conferma di consumo nullo si ferma', () => {
+  for (const key of ['num_turns', 'total_cost_usd'])
+    for (const value of [undefined, null, '0', -1, 1])
+      assert.equal(parseClaude({ ...claude, [key]: value }).stop, true, `${key}=${value}`)
+})
+
+test('una quota quasi finita non risulta esaurita', () => {
+  const used = fraction => {
+    const copy = structuredClone(agy)
+    copy.command.data.groups[0].buckets[0].remaining_fraction = fraction
+    return parseAgy(copy).groups[0].windows[0].used
+  }
+  assert.deepEqual([0, 0.004, 0.01, 0.5, 1].map(used), [100, 99, 99, 50, 0])
 })

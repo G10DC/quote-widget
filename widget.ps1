@@ -2,7 +2,7 @@
 # il pannello ad anelli) oppure in una finestra libera.
 # I dati arrivano da quote.mjs (una riga JSON); qui c'è solo la grafica. Avvio senza console: avvia.vbs
 # -Data <file.json> usa dati finti; -Screenshot <file.png> salva un'immagine ed esce (servono per le prove).
-param([string]$Data, [string]$Screenshot, [int]$Minutes = 5, [int]$Timeout = 60, [ValidateSet('', 'dark', 'light')][string]$ForceTheme, [ValidateSet('', 'bar', 'free')][string]$Mode, [string]$Collector = (Join-Path $PSScriptRoot 'quote.mjs'))
+param([string]$Data, [string]$Screenshot, [ValidateRange(1, 1440)][int]$Minutes = 5, [ValidateRange(1, 600)][int]$Timeout = 60, [ValidateSet('', 'dark', 'light')][string]$ForceTheme, [ValidateSet('', 'bar', 'free')][string]$Mode, [string]$Collector = (Join-Path $PSScriptRoot 'quote.mjs'))
 $ErrorActionPreference = 'Stop'
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -34,7 +34,10 @@ public static class Native {
   }
   // Riporta la striscia sopra la barra, solo se la barra le è passata davanti
   public static void KeepAbove(IntPtr h) {
-    for (IntPtr w = GetWindow(FindWindow("Shell_TrayWnd", null), 3); w != IntPtr.Zero; w = GetWindow(w, 3)) if (w == h) return;
+    IntPtr w = FindWindow("Shell_TrayWnd", null);
+    if (w == IntPtr.Zero) return;
+    // Limite: se le finestre si riordinano durante la scansione, GetWindow può girare in tondo
+    for (int i = 0; i < 2000 && (w = GetWindow(w, 3)) != IntPtr.Zero; i++) if (w == h) return;
     SetWindowPos(h, new IntPtr(-1), 0, 0, 0, 0, 0x13);
   }
 }
@@ -150,11 +153,19 @@ function Add-Ring($canvas, $w, $rad, $thick, $mid) {
   [void]$canvas.Children.Add($path)
 }
 
+# La quota da mostrare in numero: i 7 giorni, altrimenti la prima attiva. Una finestra sospesa non conta
+function Main-Window($windows) {
+  $active = @($windows | Where-Object { $_ -and -not $_.disabled })
+  $week = $active | Where-Object label -eq '7g' | Select-Object -First 1
+  if ($week) { $week } else { $active | Select-Object -First 1 }
+}
+function Day-Time($t) { if ($t.Date -eq (Get-Date).Date) { $t.ToString('HH:mm') } else { $t.ToString('ddd HH:mm', $it) } }
+
 # Un riquadro per gruppo di quote: anello esterno e numero = 7 giorni, anello interno = 5 ore
 function Tile($name, $full, $windows, $readAt, $problem) {
   $five = $windows | Where-Object label -eq '5h' | Select-Object -First 1
   $week = $windows | Where-Object label -eq '7g' | Select-Object -First 1
-  $main = if ($week) { $week } else { $windows | Where-Object { -not $_.disabled } | Select-Object -First 1 }
+  $main = Main-Window $windows
   $tile = New-Object Windows.Controls.StackPanel
   $tile.Width = 88; $tile.Background = 'Transparent' # trasparente ma sensibile al mouse, per il suggerimento
   $box = New-Object Windows.Controls.Grid
@@ -169,9 +180,11 @@ function Tile($name, $full, $windows, $readAt, $problem) {
   $n = Text $name $c.text 13; $n.Margin = '0,5,0,0'; $n.TextTrimming = 'CharacterEllipsis'
   [void]$tile.Children.Add($n)
   # Sotto il nome: un problema di lettura, le 5 ore finite, altrimenti quando si azzera il numero mostrato
-  $sub = if ($problem -and $windows) { Text "dati $($readAt.ToString('HH:mm'))" $c.warn 11 }
+  $sub = if ($problem -and $windows) { Text "dati $(Day-Time $readAt)" $c.warn 11 }
     elseif ($problem) { Text 'non letta' $c.warn 11 }
     elseif ($five -and -not $five.disabled -and (Left $five) -eq 0) { Text "5h: $(When $five.resets_at)" $c.bad 11 }
+    elseif (-not $main) { Text 'sospesa' $c.warn 11 }
+    elseif ($main.label -ne '7g') { Text "$($main.label): $(When $main.resets_at)" $c.dim 11 } # manca la settimana: si dice di quale durata è il numero
     else { Text (When $main.resets_at) $c.dim 11 }
   [void]$tile.Children.Add($sub)
   $tip = @($full)
@@ -182,7 +195,7 @@ function Tile($name, $full, $windows, $readAt, $problem) {
       else { "${l}: resta il $(Left $w)%" + $(if ($w.resets_at) { ', si azzera ' + ([DateTimeOffset]$w.resets_at).LocalDateTime.ToString('dddd d MMMM, HH:mm', $it) }) }
   }
   if ($problem) { $tip += "Ultima lettura non riuscita: $problem" }
-  if ($readAt) { $tip += "Letto alle $($readAt.ToString('HH:mm'))" }
+  if ($readAt) { $tip += "Letto: $(Day-Time $readAt)" }
   $tile.ToolTip = $tip -join "`n"
   $tile
 }
@@ -192,7 +205,7 @@ function Mini($name, $windows, $problem, $tip) {
   $c = $barC # le funzioni chiamate da qui vedono i colori della barra
   $five = $windows | Where-Object label -eq '5h' | Select-Object -First 1
   $week = $windows | Where-Object label -eq '7g' | Select-Object -First 1
-  $main = if ($week) { $week } else { $windows | Where-Object { -not $_.disabled } | Select-Object -First 1 }
+  $main = Main-Window $windows
   $row = New-Object Windows.Controls.StackPanel -Property @{ Orientation = 'Horizontal'; Background = 'Transparent'; ToolTip = $tip }
   [Windows.Controls.ToolTipService]::SetPlacement($row, 'Top')
   if ($strip.Children.Count) { $row.Margin = '14,0,0,0' }
@@ -203,7 +216,7 @@ function Mini($name, $windows, $problem, $tip) {
   $n = Text $name $c.dim 11
   $v = if (-not $main) { Text '?' $c.warn 12 }
     elseif ($five -and -not $five.disabled -and (Left $five) -eq 0) { Text '5h finite' $c.bad 12 }
-    else { Text "$(Left $main)%" $(if ($problem) { $c.warn } elseif ((Left $main) -eq 0) { $c.bad } else { $c.text }) 12 }
+    else { Text "$(if ($main.label -ne '7g') { $main.label + ' ' })$(Left $main)%" $(if ($problem) { $c.warn } elseif ((Left $main) -eq 0) { $c.bad } else { $c.text }) 12 }
   $v.FontWeight = 'SemiBold'
   foreach ($e in $n, $v) { $e.HorizontalAlignment = 'Left'; [void]$txt.Children.Add($e) }
   [void]$row.Children.Add($canvas); [void]$row.Children.Add($txt)
@@ -223,7 +236,6 @@ function Render($d) {
   $script:shown = $d
   $body.Children.Clear(); $strip.Children.Clear()
   foreach ($p in $d.providers) {
-    if ($p.stop) { $script:stop[$p.id] = $p.error }
     if ($p.ok) { $script:last[$p.id] = @{ groups = $p.groups; at = ([DateTimeOffset]$d.generated_at).LocalDateTime } }
     $old = $script:last[$p.id]
     $problem = if ($p.ok) { $null } elseif ($script:stop[$p.id]) { $script:stop[$p.id] } else { $p.error }
@@ -254,11 +266,15 @@ function Start-Fetch {
     $script:since = Get-Date
     if (-not $script:shown) { Note 'Leggo le quote…' }
     $poll.Start()
-  } catch { $script:proc = $null; Note 'Node non trovato' }
+  } catch {
+    if ($script:proc) { Stop-Fetch; $script:proc = $null }
+    Note 'Raccolta non avviata: Node è installato?'
+    if ($Screenshot) { Quit }
+  }
 }
 function Stop-Fetch { # termina node e i suoi figli, senza attendere: la finestra non deve bloccarsi
   # Start-Process perché in PS 5.1 lo stderr di taskkill diventerebbe un'eccezione
-  try { if (-not $script:proc.HasExited) { Start-Process taskkill.exe "/PID $($script:proc.Id) /T /F" -WindowStyle Hidden } } catch {}
+  try { if (-not $script:proc.HasExited) { Start-Process "$env:WINDIR\System32\taskkill.exe" "/PID $($script:proc.Id) /T /F" -WindowStyle Hidden } } catch {}
 }
 $poll = New-Object Windows.Threading.DispatcherTimer
 $poll.Interval = [TimeSpan]::FromMilliseconds(300)
@@ -266,14 +282,19 @@ $poll.Add_Tick({
   if (-not $script:read.IsCompleted) {
     if (((Get-Date) - $script:since).TotalSeconds -lt $Timeout) { return }
     # Bloccato: lo termina e riprova ogni $Timeout secondi; finché è vivo non parte un'altra raccolta
-    Note 'Aggiornamento bloccato, riprovo'; $script:since = Get-Date; $script:late = $true
-    Stop-Fetch; return
+    if (-not ($script:late -and $script:proc.HasExited)) {
+      Note 'Aggiornamento bloccato, riprovo'; $script:since = Get-Date; $script:late = $true
+      Stop-Fetch; return
+    }
+    # Node è finito ma un suo figlio tiene aperta l'uscita: si abbandona la lettura, la prossima raccolta riparte pulita
   }
   $poll.Stop()
   $again = $false
   try {
     if (-not $script:late) {
       $d = $script:read.Result | ConvertFrom-Json
+      # Prima di tutto: la sospensione di una fonte vale anche se la risposta è troppo vecchia per mostrarla
+      foreach ($p in $d.providers) { if ($p.stop) { $script:stop[$p.id] = $p.error } }
       # PC sospeso tra la raccolta e la lettura: dato vecchio, si rifà
       $again = ([DateTimeOffset]::Now - [DateTimeOffset]$d.generated_at).TotalMinutes -gt $Minutes
       if (-not $again) { Render $d }
@@ -299,7 +320,7 @@ function Save-State {
   if ($test) { return }
   try {
     [void](New-Item -ItemType Directory -Force $stateDir)
-    @{ mode = $script:mode; left = $script:free.left; top = $script:free.top; topmost = $script:free.topmost } | ConvertTo-Json | Set-Content $stateFile -Encoding UTF8
+    @{ mode = $script:mode; left = $script:free.left; top = $script:free.top; topmost = $script:free.topmost } | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding UTF8
   } catch {} # disco pieno o file bloccato: si perde solo la posizione
 }
 # WPF misura in unità logiche, Windows in pixel: $k è la scala del monitor principale
@@ -312,12 +333,12 @@ function Test-OnScreen($left, $top) { # tra schermi sfalsati ci sono zone vuote:
 $area = [Windows.SystemParameters]::WorkArea
 $script:mode = 'bar'
 $script:free = @{ left = $area.Right - 388 - 16; top = $area.Top + 16; topmost = $true } # 388 = larghezza con 4 anelli
-if ((Test-Path $stateFile) -and -not $test) {
+if ((Test-Path -LiteralPath $stateFile) -and -not $test) {
   try {
-    $s = Get-Content $stateFile -Raw | ConvertFrom-Json
+    $s = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
     if ($s.mode -eq 'free') { $script:mode = 'free' }
-    $script:free.topmost = [bool]$s.topmost
-    if (Test-OnScreen ([double]$s.left) ([double]$s.top)) { $script:free.left = [double]$s.left; $script:free.top = [double]$s.top }
+    if ($s.topmost -is [bool]) { $script:free.topmost = $s.topmost }
+    if ($null -ne $s.left -and $null -ne $s.top -and (Test-OnScreen ([double]$s.left) ([double]$s.top))) { $script:free.left = [double]$s.left; $script:free.top = [double]$s.top }
   } catch {} # stato illeggibile: si parte dalla barra
 }
 if ($Mode) { $script:mode = $Mode }
@@ -335,22 +356,30 @@ $guard.Add_Tick({
   if (Place-Bar) {
     if (-not $bar.IsVisible) { $bar.Show() }
     if (-not $menu.IsOpen) { [Native]::KeepAbove($barHandle) }
-  } elseif ($bar.IsVisible) { $bar.Hide() }
+  } else { # via anche il pannello, che altrimenti resterebbe sospeso sul desktop
+    if ($bar.IsVisible) { $bar.Hide() }
+    if ($win.IsVisible) { $win.Hide() }
+  }
 })
 
+function Place-Free { # la finestra intera deve stare sul suo monitor; se quel monitor non c'è più, torna su quello principale
+  $l = $script:free.left; $t = $script:free.top
+  $w = if ($win.ActualWidth) { $win.ActualWidth } else { 388 }
+  if (-not (Test-OnScreen $l $t)) { $a = [Windows.SystemParameters]::WorkArea; $l = $a.Right - $w - 16; $t = $a.Top + 16 }
+  $b = [Windows.Forms.Screen]::FromPoint((HeadPoint $l $t)).Bounds
+  $win.Left = [Math]::Max($b.Left / $k, [Math]::Min($l, $b.Right / $k - $w)); $win.Top = $t
+}
 function Set-Mode($m) {
   $script:mode = $m
   $win.Hide()
   if ($m -eq 'bar') {
     $win.Topmost = $true; $menu.Placement = 'Top'
-    [void](Place-Bar); $bar.Show(); $guard.Start()
+    if ((Place-Bar) -or $test) { $bar.Show() } # se la barra è coperta ci pensa $guard quando torna
+    $guard.Start()
   } else {
     $guard.Stop(); $bar.Hide(); $menu.Placement = 'MousePoint'
     $win.Topmost = $script:free.topmost
-    # Il bordo destro non deve uscire dal monitor su cui sta la finestra
-    $edge = [Windows.Forms.Screen]::FromPoint((HeadPoint $script:free.left $script:free.top)).Bounds.Right / $k
-    $win.Left = [Math]::Min($script:free.left, $edge - 388); $win.Top = $script:free.top
-    $win.Show()
+    Place-Free; $win.Show()
   }
 }
 function Toggle-Panel {
@@ -361,6 +390,9 @@ function Toggle-Panel {
 }
 function Quit { $guard.Stop(); if ($script:proc) { Stop-Fetch }; $app.Shutdown() }
 
+function Test-Startup { # attivo solo se il collegamento punta a questa copia del progetto
+  try { (Test-Path -LiteralPath $startup) -and (New-Object -ComObject WScript.Shell).CreateShortcut($startup).Arguments -eq "`"$vbs`"" } catch { $false }
+}
 function Refresh-Now { if (-not $script:proc) { $script:stop.Clear(); Start-Fetch } } # a mano si riprova anche una fonte sospesa
 $menu = New-Object Windows.Controls.ContextMenu
 function MenuItem($text, $action, $checked) {
@@ -378,20 +410,21 @@ $mStart = MenuItem 'Avvia con Windows' {
     if ($this.IsChecked) {
       $l = (New-Object -ComObject WScript.Shell).CreateShortcut($startup)
       $l.TargetPath = "$env:WINDIR\System32\wscript.exe"; $l.Arguments = "`"$vbs`""; $l.WorkingDirectory = $PSScriptRoot; $l.Save()
-    } elseif (Test-Path $startup) { Remove-Item $startup }
+    } elseif (Test-Path -LiteralPath $startup) { Remove-Item -LiteralPath $startup }
   } catch {}
-  $this.IsChecked = Test-Path $startup # la spunta dice com'è davvero
+  $this.IsChecked = Test-Startup # la spunta dice com'è davvero
 } $false
 [void](MenuItem 'Chiudi' { Quit })
 $menu.Add_Opened({
   $mBar.IsChecked = $script:mode -eq 'bar'; $mTop.IsEnabled = $script:mode -eq 'free'
-  $mTop.IsChecked = $script:free.topmost; $mStart.IsChecked = Test-Path $startup
+  $mTop.IsChecked = $script:free.topmost; $mStart.IsChecked = Test-Startup
   # La striscia non prende mai il fuoco: senza questo il menu resterebbe aperto cliccando altrove
   if ($script:mode -eq 'bar' -and -not $win.IsVisible) { [void][Native]::SetForegroundWindow($barHandle) }
 })
 $win.ContextMenu = $menu; $pad.ContextMenu = $menu
 
 $pad.Add_MouseLeftButtonUp({ Toggle-Panel })
+$win.Add_SizeChanged({ if ($script:mode -eq 'free') { Place-Free } }) # un gruppo in più allarga la finestra
 $win.Add_Deactivated({ if ($script:mode -eq 'bar' -and -not $menu.IsOpen) { $win.Hide() } })
 $win.Add_MouseLeftButtonDown({
   if ($script:mode -ne 'free') { return }
@@ -404,7 +437,13 @@ $themeTimer = New-Object Windows.Threading.DispatcherTimer # segue il cambio di 
 $themeTimer.Interval = [TimeSpan]::FromSeconds(3)
 $themeTimer.Add_Tick({
   $now = Get-Theme
-  if ($now -ne $script:theme) { Set-Theme $now; if ($script:shown) { Render $script:shown } }
+  if ($now -ne $script:theme) { # ridisegna, ma conserva l'avviso: i dati non sono diventati più freschi
+    $msg = $note.Text; Set-Theme $now
+    if ($script:shown) { Render $script:shown }
+    Note $msg
+  }
+  # Monitor scollegato con la finestra sopra (non mentre la si trascina)
+  if ($script:mode -eq 'free' -and [Windows.Forms.Control]::MouseButtons -eq 'None' -and -not (Test-OnScreen $win.Left $win.Top)) { Place-Free }
 })
 $timer = New-Object Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMinutes($Minutes)
@@ -417,7 +456,7 @@ $app.Add_Startup({
   [Native]::NoActivate($barHandle)
   Set-Mode $script:mode
   if ($Data) {
-    Render (Get-Content $Data -Raw -Encoding UTF8 | ConvertFrom-Json)
+    Render (Get-Content -LiteralPath $Data -Raw -Encoding UTF8 | ConvertFrom-Json)
     if ($Screenshot) { Save-Shot; Quit }
   } else { Start-Fetch; $timer.Start(); $themeTimer.Start() }
 })

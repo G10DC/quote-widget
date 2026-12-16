@@ -22,13 +22,14 @@ function parse(name, read) {
 }
 
 function title(value) {
-  check(typeof value === 'string' && value.trim() && !/[@\r\n]|\b(?:token|accountId|bearer)\b|sk-|eyJ\w+\./i.test(value))
+  check(typeof value === 'string' && value.trim() && value.length <= 40 && !/[@\r\n]|\b(?:token|accountId|bearer)\b|sk-|eyJ\w+\./i.test(value))
   return value
 }
 
 function quota(label, used, reset, disabled = false) {
   check(Number.isFinite(used) && used >= 0 && used <= 100 && typeof disabled === 'boolean')
-  return { label, used: Math.round(used), resets_at: reset == null ? null : new Date(reset).toISOString(), disabled }
+  // 100 solo se è davvero esaurita: 99,6% usato non deve diventare «finita»
+  return { label, used: used < 100 ? Math.min(99, Math.round(used)) : 100, resets_at: reset == null ? null : new Date(reset).toISOString(), disabled }
 }
 
 function claudeReset(line, now) {
@@ -49,7 +50,8 @@ function claudeReset(line, now) {
 }
 
 export function parseClaude(obj, now = new Date()) {
-  if (obj?.local_command !== 'usage' || obj.num_turns > 0 || obj.total_cost_usd > 0)
+  // Serve la conferma esplicita del consumo nullo: un campo mancante vale come un dubbio
+  if (obj?.local_command !== 'usage' || obj.num_turns !== 0 || obj.total_cost_usd !== 0)
     return { ...provider('Claude', 'Possibile chiamata al modello. Interrogazioni sospese.'), stop: true }
   return parse('Claude', () => {
     check(!obj.is_error && typeof obj.result === 'string')
@@ -107,10 +109,10 @@ function collect(name, command, args, parser, fallback) {
       done = true
       clearTimeout(timer)
       if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return resolve(value)
-      if (win && rpc) {
-        // Mantieni aperto stdin finché taskkill può risalire dallo shim a tutti i figli.
+      if (win) {
+        // Mantieni aperto stdin di Codex finché taskkill può risalire dallo shim a tutti i figli.
         execFile(join(process.env.SystemRoot, 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { ...hidden, timeout: 5000 }, error => {
-          child.stdin.destroy()
+          child.stdin?.destroy()
           child.stdout.destroy()
           if (error) child.kill()
           resolve(error ? failed : value)
@@ -171,6 +173,8 @@ function collect(name, command, args, parser, fallback) {
 }
 
 if (import.meta.main) {
+  // Ora di inizio, non di fine: se il PC va in sospensione a metà raccolta i dati risultano vecchi e il widget li rifà
+  const generated_at = new Date().toISOString()
   const skip = new Set(process.argv.slice(2).filter(s => s.startsWith('--skip=')).flatMap(s => s.slice(7).split(',')))
   const run = (name, ...args) => skip.has(name.toLowerCase()) ? provider(name, 'saltato') : collect(name, ...args)
   const providers = await Promise.all([
@@ -181,5 +185,5 @@ if (import.meta.main) {
     run('Antigravity', 'agy', ['usage', '--json'], parseAgy,
       process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe'))
   ])
-  console.log(JSON.stringify({ generated_at: new Date().toISOString(), providers }))
+  console.log(JSON.stringify({ generated_at, providers }))
 }

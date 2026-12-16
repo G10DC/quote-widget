@@ -17,4 +17,4 @@ Striscia sulla barra delle applicazioni di Windows 11 (o finestra libera) con la
 | `avvia.vbs` | avvia la finestra senza console |
 | `test/` | `node --test`, con risposte reali del 16/12/2026 |
 
-`/usage` di Claude non consuma quota. Se un aggiornamento lo facesse finire al modello, il raccoglitore se ne accorge e il widget smette di interrogare Claude fino ad «Aggiorna ora».
+`/usage` di Claude oggi non consuma quota (risposta con 0 turni e 0 $). Se un aggiornamento lo facesse finire al modello, o togliesse quella conferma, il widget smette di interrogare Claude fino ad «Aggiorna ora» o al riavvio.
