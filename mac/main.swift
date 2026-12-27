@@ -1,7 +1,7 @@
-// Widget quote per la scrivania del Mac: quota rimanente di Claude, Codex e Antigravity.
+// Widget quote per la barra dei menu (e, a scelta, la scrivania) del Mac: quota rimanente di Claude, Codex e Antigravity.
 // Stesse fonti, regole e colori di quote.mjs e widget.ps1 (Windows), in un solo eseguibile senza dipendenze.
 //   --text                        legge le quote dal vivo, le stampa ed esce
-//   --snapshot <png> [--light]    come sopra, e salva l'immagine del pannello
+//   --snapshot <png> [--light] [--compact | --bar]  come sopra, e salva l'immagine del pannello o della barra
 //   --self-test <cartella>        controlla i parser sulle risposte reali in test/fixtures
 import Cocoa
 
@@ -12,6 +12,24 @@ let commandTimeout: TimeInterval = 30
 
 struct Quota { let label: String; let used: Int; let reset: Date?; let disabled: Bool
     var left: Int { 100 - used }
+
+    /// Durata della finestra, dall'etichetta («5h», «7g», «7g Opus»).
+    var length: TimeInterval? {
+        guard let m = match(#"^(\d+)([hg])\b"#, label), let n = Double(m[1]!) else { return nil }
+        return n * (m[2] == "h" ? 3600 : 86400)
+    }
+    /// Parte di tempo che manca all'azzeramento, da 0 a 1.
+    func timeLeft(_ now: Date) -> Double? {
+        guard !disabled, let reset = reset, let length = length, reset > now else { return nil }
+        return min(1, reset.timeIntervalSince(now) / length)
+    }
+    /// Quando finisce la quota al ritmo medio tenuto finora, solo se prima dell'azzeramento.
+    /// `read` è l'ora della lettura. Nel primo decimo della finestra la stima sarebbe troppo incerta.
+    func runsOut(read: Date) -> Date? {
+        guard let rest = timeLeft(read), let length = length, let reset = reset, used > 0, left > 0, rest <= 0.9 else { return nil }
+        let end = read + (1 - rest) * length * Double(left) / Double(used)
+        return end < reset ? end : nil
+    }
 }
 struct Group { let name: String; let quotas: [Quota] }
 struct Failure: Error { let text: String; var stop = false }
@@ -241,7 +259,16 @@ func when(_ date: Date?) -> String {
     let gap = date.timeIntervalSinceNow
     return gap <= 0 ? "azzerata" : italian(gap > 6 * 86400 ? "d MMM HH:mm" : gap > 20 * 3600 ? "EEE HH:mm" : "HH:mm", date)
 }
+/// Tempo che manca: «45 min», «3 h 40 min», «6 g 16 h».
+func remaining(_ date: Date) -> String {
+    let m = max(1, Int(date.timeIntervalSinceNow / 60))
+    return m < 60 ? "\(m) min" : m < 1440 ? "\(m / 60) h \(m % 60) min" : "\(m / 1440) g \(m % 1440 / 60) h"
+}
 func dayTime(_ date: Date) -> String { italian(Calendar.current.isDateInToday(date) ? "HH:mm" : "EEE HH:mm", date) }
+
+func longLabel(_ label: String) -> String {
+    label.replacingOccurrences(of: "5h", with: "5 ore").replacingOccurrences(of: "7g", with: "7 giorni")
+}
 
 struct Tile {
     let name: String, full: String, quotas: [Quota], readAt: Date?, problem: String?
@@ -250,13 +277,23 @@ struct Tile {
     /// Il numero grande: i 7 giorni, altrimenti la prima quota attiva.
     var main: Quota? { [week].compactMap { $0 }.first { !$0.disabled } ?? quotas.first { !$0.disabled } }
 
+    /// Le quote in ordine di lettura: prima le 5 ore, poi il resto.
+    var ordered: [Quota] { [five].compactMap { $0 } + quotas.filter { $0.label != "5h" } }
+    /// Avviso di ritmo per la quota che finirebbe per prima; tace se una è già finita o la lettura è fallita.
+    var warning: String? {
+        guard problem == nil, let readAt = readAt, !quotas.contains(where: { !$0.disabled && $0.left == 0 }) else { return nil }
+        let ends = ordered.compactMap { q in q.runsOut(read: readAt).map { (q, $0) } }.filter { $0.1 > Date() }
+        return ends.min { $0.1 < $1.1 }.map { "A questo ritmo \(longLabel($0.0.label)) finite: \(when($0.1)) (stima)" }
+    }
+
     var tip: String {
         var lines = [full]
-        for q in [five].compactMap({ $0 }) + quotas.filter({ $0.label != "5h" }) {
-            let l = q.label.replacingOccurrences(of: "5h", with: "5 ore").replacingOccurrences(of: "7g", with: "7 giorni")
+        for q in ordered {
+            let l = longLabel(q.label)
             lines.append(q.disabled ? "\(l): sospesa finché i 7 giorni sono esauriti"
                 : "\(l): \(q.left)% rimasto" + (q.reset.map { ", si azzera " + italian("EEEE d MMMM, HH:mm", $0) } ?? ""))
         }
+        if let warning = warning { lines.append(warning) }
         if let problem = problem { lines.append("Ultima lettura non riuscita: \(problem)") }
         if let readAt = readAt { lines.append("Letto: \(dayTime(readAt))") }
         return lines.joined(separator: "\n")
@@ -280,20 +317,75 @@ struct Palette {
     func level(_ left: Int) -> NSColor { left <= 50 ? bad : left <= 65 ? warn : ok }
 }
 
+func ring(_ q: Quota?, _ center: NSPoint, _ radius: CGFloat, _ width: CGFloat, _ c: Palette, track: NSColor? = nil, flipped: Bool = true) {
+    func arc(_ percent: Int, _ color: NSColor) {
+        let path = NSBezierPath(), sweep = 3.6 * CGFloat(percent)
+        // In senso orario dall'alto; in una vista capovolta gli angoli crescono già in senso orario
+        if flipped { path.appendArc(withCenter: center, radius: radius, startAngle: -90, endAngle: -90 + sweep) }
+        else { path.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - sweep, clockwise: true) }
+        path.lineWidth = width; path.lineCapStyle = .round
+        color.setStroke(); path.stroke()
+    }
+    arc(100, track ?? c.track)
+    if let q = q, !q.disabled, q.left > 0 { arc(q.left, c.level(q.left)) }
+}
+
+/// Immagine per la barra dei menu: per ogni servizio anelli (fuori 7 giorni, dentro 5 ore), nome e numero dei 7 giorni.
+func barImage(_ tiles: [Tile]) -> NSImage {
+    let nameFont = NSFont.systemFont(ofSize: 8, weight: .medium), numberFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+    let cells: [(tile: Tile, name: String, value: String, width: CGFloat)] = tiles.map { t in
+        let name = t.name == "Claude/GPT" ? "C/GPT" : t.name == "Antigravity" ? "Agy" : t.name
+        let fiveOver = t.five.map { !$0.disabled && $0.left == 0 } ?? false
+        let value = t.main.map { fiveOver && $0.left > 0 ? "5h: 0" : "\($0.left)%" } ?? "?"
+        let width = max((name as NSString).size(withAttributes: [.font: nameFont]).width, (value as NSString).size(withAttributes: [.font: numberFont]).width)
+        return (t, name, value, ceil(width))
+    }
+    let gap: CGFloat = 9, text: CGFloat = 21
+    let width = cells.map { text + $0.width }.reduce(0, +) + gap * CGFloat(max(0, cells.count - 1))
+    return NSImage(size: NSSize(width: width, height: 22), flipped: false) { _ in
+        // La barra segue lo sfondo della scrivania, non il tema: conta l'aspetto con cui viene disegnata
+        let c = NSAppearance.currentDrawing().bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? Palette.dark : .light
+        let track = c.text.withAlphaComponent(0.25)
+        var x: CGFloat = 0
+        for cell in cells {
+            let t = cell.tile, center = NSPoint(x: x + 9, y: 11)
+            ring(t.week, center, 7.5, 2.5, c, track: track, flipped: false)
+            ring(t.five, center, 3.75, 2.5, c, track: track, flipped: false)
+            (cell.name as NSString).draw(at: NSPoint(x: x + text, y: 11), withAttributes: [.font: nameFont, .foregroundColor: c.text])
+            let color = t.problem != nil ? c.warn : cell.value == "0%" || cell.value == "5h: 0" ? c.bad : c.text
+            (cell.value as NSString).draw(at: NSPoint(x: x + text, y: 0), withAttributes: [.font: numberFont, .foregroundColor: color])
+            x += text + cell.width + gap
+        }
+        return true
+    }
+}
+
 final class PanelView: NSView {
     static let tile = NSSize(width: 88, height: 116), pad = NSSize(width: 14, height: 12)
-    var tiles: [Tile] = [] { didSet { layoutTips(); needsDisplay = true } }
+    static let margin: CGFloat = 16, inner: CGFloat = 348, heading: CGFloat = 32 // vista dettagliata
+    var tiles: [Tile] = [] { didSet { reload() } }
+    var compact = false { didSet { reload() } }
+    var inMenu = false // nel menu lo sfondo lo mette il sistema
+
+    func reload() { layoutTips(); needsDisplay = true }
 
     var fitting: NSSize {
-        NSSize(width: CGFloat(max(1, tiles.count)) * Self.tile.width + 2 * Self.pad.width, height: Self.tile.height + 2 * Self.pad.height)
+        if !compact {
+            return NSSize(width: Self.inner + 2 * Self.margin, height: tiles.indices.last.map { frame($0).maxY } ?? Self.heading)
+        }
+        return NSSize(width: CGFloat(max(1, tiles.count)) * Self.tile.width + 2 * Self.pad.width, height: Self.tile.height + 2 * Self.pad.height)
     }
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 
+    private func height(_ t: Tile) -> CGFloat { 30 + 19 * CGFloat(t.quotas.count) + (t.warning == nil ? 0 : 17) + 7 }
     private func frame(_ i: Int) -> NSRect {
-        NSRect(origin: NSPoint(x: Self.pad.width + CGFloat(i) * Self.tile.width, y: Self.pad.height), size: Self.tile)
+        if !compact {
+            return NSRect(x: Self.margin, y: Self.heading + tiles[..<i].map(height).reduce(0, +), width: Self.inner, height: height(tiles[i]))
+        }
+        return NSRect(origin: NSPoint(x: Self.pad.width + CGFloat(i) * Self.tile.width, y: Self.pad.height), size: Self.tile)
     }
     private func layoutTips() {
         removeAllToolTips()
@@ -308,10 +400,58 @@ final class PanelView: NSView {
 
     override func draw(_ dirty: NSRect) {
         let c = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? Palette.dark : .light
-        let card = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
-        c.bg.setFill(); card.fill()
-        c.line.setStroke(); card.stroke()
-        for (i, tile) in tiles.enumerated() { draw(tile, in: frame(i), c) }
+        if !inMenu {
+            let card = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
+            c.bg.setFill(); card.fill()
+            c.line.setStroke(); card.stroke()
+        }
+        if !compact {
+            let r = NSRect(x: Self.margin, y: 0, width: Self.inner, height: Self.heading)
+            text("Quota rimanente", 19, r, .systemFont(ofSize: 11, weight: .medium), c.dim, .left)
+            text(tiles.compactMap(\.readAt).max().map { "letta \(dayTime($0))" } ?? "lettura…", 19, r, .systemFont(ofSize: 11), c.dim, .right)
+        }
+        for (i, tile) in tiles.enumerated() { compact ? draw(tile, in: frame(i), c) : detail(tile, in: frame(i), c) }
+    }
+
+    /// Un blocco della vista dettagliata: nome, una riga per quota ed eventuale avviso di ritmo.
+    private func detail(_ t: Tile, in r: NSRect, _ c: Palette) {
+        c.line.setFill()
+        NSRect(x: r.minX, y: r.minY, width: r.width, height: 1).fill()
+        text(t.full, r.minY + 17, r, .systemFont(ofSize: 13, weight: .semibold), c.text, .left)
+        if t.problem != nil {
+            text(t.readAt.map { "dati \(dayTime($0))" } ?? "non letta", r.minY + 17, r, .systemFont(ofSize: 11), c.warn, .right)
+        }
+        let small = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        var y = r.minY + 37
+        func column(_ x: CGFloat, _ width: CGFloat) -> NSRect { NSRect(x: r.minX + x, y: 0, width: width, height: 0) }
+        for q in t.ordered {
+            let ended = !q.disabled && q.left == 0
+            text(longLabel(q.label), y, column(0, 62), small, c.dim, .left)
+            bar(q, NSRect(x: r.minX + 64, y: y - 3, width: 100, height: 6), c)
+            if !q.disabled {
+                text("\(q.left)%", y, column(166, 40), .monospacedDigitSystemFont(ofSize: 12, weight: .semibold), ended ? c.bad : c.text, .right)
+            }
+            let live = (q.reset ?? .distantPast) > Date()
+            let reset = q.disabled ? "sospesa" : live ? "\(when(q.reset)) · \(remaining(q.reset!))" : when(q.reset)
+            text(reset, y, column(210, Self.inner - 210), small, ended ? c.bad : c.dim, .right)
+            y += 19
+        }
+        if let warning = t.warning { text(warning, y, r, .systemFont(ofSize: 11), c.warn, .left) }
+    }
+
+    /// Barra di quanto resta; la tacca segna il tempo che manca all'azzeramento.
+    private func bar(_ q: Quota, _ r: NSRect, _ c: Palette) {
+        c.track.setFill()
+        NSBezierPath(roundedRect: r, xRadius: 3, yRadius: 3).fill()
+        guard !q.disabled else { return }
+        if q.left > 0 {
+            c.level(q.left).setFill()
+            NSBezierPath(roundedRect: NSRect(x: r.minX, y: r.minY, width: max(6, r.width * CGFloat(q.left) / 100), height: r.height), xRadius: 3, yRadius: 3).fill()
+        }
+        if let time = q.timeLeft(Date()) {
+            c.text.setFill()
+            NSRect(x: r.minX + (r.width - 2) * CGFloat(time), y: r.minY - 3, width: 2, height: r.height + 6).fill()
+        }
     }
 
     private func draw(_ t: Tile, in r: NSRect, _ c: Palette) {
@@ -334,21 +474,10 @@ final class PanelView: NSView {
         return ((main.label == "7g" ? "" : main.label + ": ") + when(main.reset), c.dim)
     }
 
-    private func ring(_ q: Quota?, _ center: NSPoint, _ radius: CGFloat, _ width: CGFloat, _ c: Palette) {
-        func arc(_ percent: Int, _ color: NSColor) {
-            let path = NSBezierPath()
-            // Vista capovolta: angoli crescenti = senso orario, partendo dall'alto (-90°)
-            path.appendArc(withCenter: center, radius: radius, startAngle: -90, endAngle: -90 + 3.6 * CGFloat(percent))
-            path.lineWidth = width; path.lineCapStyle = .round
-            color.setStroke(); path.stroke()
-        }
-        arc(100, c.track)
-        if let q = q, !q.disabled, q.left > 0 { arc(q.left, c.level(q.left)) }
-    }
-
-    private func text(_ s: String, _ midY: CGFloat, _ r: NSRect, _ font: NSFont, _ color: NSColor) {
+    private func text(_ s: String, _ midY: CGFloat, _ r: NSRect, _ font: NSFont, _ color: NSColor,
+                      _ align: NSTextAlignment = .center) {
         let style = NSMutableParagraphStyle()
-        style.alignment = .center; style.lineBreakMode = .byTruncatingTail
+        style.alignment = align; style.lineBreakMode = .byTruncatingTail
         let a = NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
         let h = a.size().height
         a.draw(in: NSRect(x: r.minX, y: midY - h / 2, width: r.width, height: h))
@@ -382,7 +511,10 @@ struct Board {
 // MARK: - App
 
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
-    private let view = PanelView()
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let menuView = PanelView() // pannello nel menu della barra
+    private let view = PanelView()     // riquadro sulla scrivania, facoltativo
+    private var appearanceWatch: NSKeyValueObservation?
     private var window: NSWindow!
     private var board = Board()
     private var timer: Timer?
@@ -391,7 +523,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     private let settings = UserDefaults.standard
 
     func applicationDidFinishLaunching(_ note: Notification) {
-        view.tiles = board.tiles
+        view.compact = settings.bool(forKey: "compact")
         window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fitting), styleMask: .borderless, backing: .buffered, defer: false)
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -404,11 +536,36 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         let menu = NSMenu()
         menu.delegate = self
         view.menu = menu
+        let barMenu = NSMenu()
+        barMenu.delegate = self
+        barMenu.autoenablesItems = false
+        item.menu = barMenu
+        menuView.inMenu = true
+        item.button?.imagePosition = .imageOnly
+        appearanceWatch = item.button?.observe(\.effectiveAppearance) { [weak self] button, _ in
+            // Solo se cambia davvero: assegnare l'immagine può notificare di nuovo lo stesso aspetto
+            guard let self = self, self.barLook != button.effectiveAppearance.name else { return }
+            DispatchQueue.main.async { self.drawBar() }
+        }
         applyLevel()
-        place()
-        window.orderFrontRegardless()
+        redraw()
+        showDesktop()
+        if let bar = item.button?.window {
+            NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged), name: NSWindow.didChangeOcclusionStateNotification, object: bar)
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(place), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         visibilityChanged()
+    }
+
+    private var barLook: NSAppearance.Name?
+    private func drawBar() {
+        guard let button = item.button else { return }
+        barLook = button.effectiveAppearance.name
+        button.image = barImage(board.tiles)
+        button.setAccessibilityLabel(board.tiles.map { "\($0.full): \($0.main.map { "\($0.left)%" } ?? "non letta")" }.joined(separator: ", "))
+    }
+    private func showDesktop() {
+        if settings.bool(forKey: "desktop") { place(); window.orderFrontRegardless() } else { window.orderOut(nil) }
     }
 
     // Sulla scrivania: appena sopra le icone, sotto tutte le finestre.
@@ -432,11 +589,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         settings.set(NSStringFromPoint(NSPoint(x: window.frame.minX, y: window.frame.maxY)), forKey: "topLeft")
     }
 
-    // Se il widget è coperto o lo schermo è spento non gira nessun timer e non parte nessun CLI.
+    // Se barra e riquadro sono nascosti (app a schermo intero, schermo spento) non gira nessun timer e non parte nessun CLI.
     func windowDidChangeOcclusionState(_ note: Notification) { visibilityChanged() }
-    private func visibilityChanged() {
+    @objc private func visibilityChanged() {
         timer?.invalidate(); timer = nil
-        guard window.occlusionState.contains(.visible) else { return }
+        guard [window, item.button?.window].contains(where: { $0?.occlusionState.contains(.visible) ?? false }) else { return }
         let t = Timer(timeInterval: 60, repeats: true) { [weak self] _ in self?.tick() }
         t.tolerance = 15
         RunLoop.main.add(t, forMode: .common)
@@ -444,8 +601,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         tick()
     }
     private func tick() {
-        view.needsDisplay = true // le ore «azzerata» cambiano anche senza nuove letture
+        redraw() // tempi mancanti e avvisi cambiano anche senza nuove letture
         if Date().timeIntervalSince(lastRead) >= refreshEvery - 5 { refresh(skip: board.stopped) }
+    }
+    private func redraw() {
+        drawBar()
+        for v in [view, menuView] { v.tiles = board.tiles }
+        menuView.setFrameSize(menuView.fitting)
+        if view.fitting != window.frame.size { place() }
     }
     private func refresh(skip: Set<String>) {
         if reading { return }
@@ -455,26 +618,51 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         collect(skip: skip) { [self] results in
             reading = false
             board.update(results, at: start)
-            let count = view.tiles.count
-            view.tiles = board.tiles
-            if view.tiles.count != count { place() }
+            redraw()
         }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if menu === item.menu {
+            redraw()
+            let panel = NSMenuItem()
+            panel.view = menuView
+            menu.addItem(panel)
+            menu.addItem(.separator())
+        }
         let update = menu.addItem(withTitle: reading ? "Aggiornamento in corso…" : "Aggiorna ora", action: reading ? nil : #selector(refreshNow), keyEquivalent: "")
-        let front = menu.addItem(withTitle: "Sempre in primo piano", action: #selector(toggleFront), keyEquivalent: "")
-        front.state = settings.bool(forKey: "front") ? .on : .off
+        update.target = self
+        update.isEnabled = !reading
+        func toggle(_ title: String, _ action: Selector, _ on: Bool) {
+            let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            entry.target = self
+            entry.state = on ? .on : .off
+        }
+        let desktop = settings.bool(forKey: "desktop")
+        toggle("Riquadro sulla scrivania", #selector(toggleDesktop), desktop)
+        if desktop {
+            toggle("Riquadro sempre in primo piano", #selector(toggleFront), settings.bool(forKey: "front"))
+            toggle("Riquadro compatto", #selector(toggleCompact), view.compact)
+        }
         menu.addItem(.separator())
         let quit = menu.addItem(withTitle: "Esci", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-        update.target = self; front.target = self; quit.target = NSApp
+        quit.target = NSApp
     }
     @objc private func refreshNow() { refresh(skip: []) }
+    @objc private func toggleDesktop() {
+        settings.set(!settings.bool(forKey: "desktop"), forKey: "desktop")
+        showDesktop()
+    }
+    @objc private func toggleCompact() {
+        view.compact.toggle()
+        settings.set(view.compact, forKey: "compact")
+        redraw()
+    }
     @objc private func toggleFront() {
         settings.set(!settings.bool(forKey: "front"), forKey: "front")
         applyLevel()
-        window.orderFrontRegardless()
+        showDesktop()
     }
 }
 
@@ -509,6 +697,12 @@ func selfTest(_ dir: String) throws {
     board.update(["Codex": .failure(unexpected)], at: Date())
     let kept = board.tiles.first { $0.name == "Codex" }!
     expect(kept.main?.used == 45 && kept.problem != nil, "il dato vecchio resta, segnalato")
+    // Ritmo: a metà delle 5 ore con l'80% usato finisce fra 37,5 minuti; con il 40% arriva in fondo
+    let now = Date(), half = now + 2.5 * 3600
+    let end = try quota("5h", 80, half).runsOut(read: now)
+    expect(end.map { abs($0.timeIntervalSince(now) - 2250) < 1 } ?? false, "ritmo: fine prevista")
+    expect(try quota("5h", 40, half).runsOut(read: now) == nil, "ritmo sostenibile")
+    expect(try quota("7g Opus", 9, now + 6.9 * 86400).runsOut(read: now) == nil, "ritmo: troppo presto")
     print("self-test ok")
 }
 
@@ -527,10 +721,15 @@ if let dir = option("--self-test") {
         if let path = option("--snapshot") {
             let view = PanelView()
             view.appearance = NSAppearance(named: args.contains("--light") ? .aqua : .darkAqua)
+            view.compact = args.contains("--compact")
             view.tiles = board.tiles
             view.frame.size = view.fitting
-            let image = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
-            view.cacheDisplay(in: view.bounds, to: image)
+            let bar = NSImageView(image: barImage(board.tiles))
+            bar.appearance = view.appearance
+            bar.frame.size = bar.image!.size
+            let shown = args.contains("--bar") ? bar : view
+            let image = shown.bitmapImageRepForCachingDisplay(in: shown.bounds)!
+            shown.cacheDisplay(in: shown.bounds, to: image)
             try! image.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
         }
         exit(0)
