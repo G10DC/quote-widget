@@ -15,6 +15,16 @@ Striscia sulla barra delle applicazioni di Windows 11 (o finestra libera) con la
 | `quote.mjs` | interroga le tre fonti e stampa un JSON: `claude -p /usage`, `codex app-server`, `agy usage --json` |
 | `widget.ps1` | striscia, pannello e finestra (WPF, PowerShell 5.1; il file va salvato in UTF-8 con BOM) |
 | `avvia.vbs` | avvia la finestra senza console |
+| `mac/` | versione per macOS (vedi sotto): `main.swift` e `install.sh` |
 | `test/` | `node --test`, con risposte reali del 16/12/2026 |
 
 `/usage` di Claude oggi non consuma quota (risposta con 0 turni e 0 $). Se un aggiornamento lo facesse finire al modello, o togliesse quella conferma, il widget smette di interrogare Claude fino ad «Aggiorna ora» o al riavvio.
+
+## macOS
+
+Riquadro sulla scrivania, sopra le icone e sotto le finestre, con le stesse fonti, soglie e lettura della versione Windows. Un solo file Swift/AppKit, senza dipendenze: legge i tre CLI da sé, quindi `quote.mjs` e Node 26 non servono. Provato su macOS 12.7 Intel.
+
+- **Installazione e aggiornamento:** `mac/install.sh` (compila, esegue il self-test, installa `/Applications/QuoteWidget.app` e l'avvio al login). `mac/install.sh --remove` toglie tutto.
+- **Uso:** si trascina con il mouse; al passaggio mostra i dettagli; clic destro per «Aggiorna ora», «Sempre in primo piano», «Esci».
+- **Consumi:** legge ogni 5 minuti e solo se è visibile. Coperto dalle finestre o a schermo spento non avvia nulla; quando ricompare si aggiorna se i dati sono vecchi.
+- **Prove:** `QuoteWidget --text` stampa le quote, `--snapshot file.png [--light]` salva l'immagine, `--self-test test/fixtures` controlla i parser.
